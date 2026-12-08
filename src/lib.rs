@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-multi-user — multi-user.target state and session capacity.
 //!
 //! Reports default target, multi-user dependency closure, and
