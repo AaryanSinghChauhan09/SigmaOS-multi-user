@@ -1,164 +1,86 @@
-//! SigmaOS-multi-user — CLI over the persistent user store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-multiuser — multi-user state CLI.
 //!
-//! Commands:
-//!   user add <id> <name> [kind] [detail]
-//!   user list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_MULTI_USER_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/multi-user.db`.
+//! Usage: sigmaos-multiuser status|checklist|sessions|inittab [file]
 
-use std::path::PathBuf;
+use multi_user as lib;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use multi_user::{Event, MultiUser, User};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-multi-user: {msg}");
-    ExitCode::FAILURE
-}
-
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-multi-user [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 user add <id> <name> [kind] [detail]\n\
-         \x20 user list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_MULTI_USER_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/multi-user.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/multi-user.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("multi-user.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: sigmaos-multiuser <status|checklist|sessions|inittab>");
+        return ExitCode::from(2);
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match MultiUser::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "user" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_user(User {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match args[1].as_str() {
+        "status" => {
+            let dt = lib::default_target().unwrap_or_else(|| "unknown".into());
+            println!("default target: {dt}");
+            println!("multi-user ready: {}", lib::multiuser_ready());
+            println!("rescue/emergency: {}", lib::in_rescue());
+            match lib::capacity_check(10) {
+                Some((n, warn)) => println!("sessions: {n}{}", if warn { " (HIGH)" } else { "" }),
+                None => println!("sessions: unknown (loginctl unavailable)"),
             }
-            Some("list") => {
-                for it in store.users() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
+            if lib::multiuser_ready() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("users: {}", store.user_count());
-            println!("events: {}", store.event_count());
         }
-        _ => usage(),
-    }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
+        "checklist" => {
+            let mut bad = false;
+            for (u, s) in lib::checklist() {
+                let mark = match s {
+                    lib::TargetState::Active => "ok",
+                    lib::TargetState::Failed => "FAIL",
+                    _ => "----",
+                };
+                if s == lib::TargetState::Failed {
+                    bad = true;
+                }
+                println!("{mark:<5} {u:<32} {s:?}");
+            }
+            if bad {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        "sessions" => match lib::session_count() {
+            Some(n) => {
+                println!("{n} active session(s)");
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("loginctl unavailable");
+                ExitCode::FAILURE
+            }
+        },
+        "inittab" => {
+            let f = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| "/etc/inittab".into());
+            match std::fs::read_to_string(&f) {
+                Ok(t) => {
+                    for (lvl, act) in lib::parse_inittab(&t) {
+                        println!("runlevel {lvl}: {act}");
+                    }
+                    if let Some(d) = lib::inittab_default(&t) {
+                        println!("default runlevel: {d}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{f}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: sigmaos-multiuser <status|checklist|sessions|inittab>");
+            ExitCode::from(2)
         }
     }
-    ExitCode::SUCCESS
 }

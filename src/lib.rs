@@ -1,240 +1,208 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-multi-user: multi user component model.
+//! SigmaOS-multi-user — multi-user.target state and session capacity.
 //!
-//! Real implementation: users, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Reports default target, multi-user dependency closure, and
+//! concurrent-login capacity vs current sessions.
 
-use std::collections::BTreeMap;
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct User {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// systemd target states of interest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TargetState {
+    Inactive,
+    Active,
+    Failed,
+    Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum MultiUserError {
-    EmptyUserName,
-    DuplicateUser(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for MultiUserError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyUserName => write!(f, "user name must not be empty"),
-            Self::DuplicateUser(id) => write!(f, "duplicate user {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+impl TargetState {
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "active" => Self::Active,
+            "inactive" | "dead" => Self::Inactive,
+            "failed" => Self::Failed,
+            _ => Self::Unknown,
         }
     }
 }
 
-impl std::error::Error for MultiUserError {}
-
-pub struct MultiUser {
-    pub name: String,
-    users: BTreeMap<String, User>,
-    events: BTreeMap<String, Event>,
+/// Run `systemctl is-active <unit>` → state.
+pub fn unit_state(unit: &str) -> TargetState {
+    let out = std::process::Command::new("systemctl")
+        .args(["is-active", unit])
+        .output();
+    match out {
+        Ok(o) => {
+            let s = String::from_utf8_lossy(&o.stdout);
+            TargetState::parse(&s)
+        }
+        Err(_) => TargetState::Unknown,
+    }
 }
 
-impl MultiUser {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            users: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Get default boot target via `systemctl get-default`.
+pub fn default_target() -> Option<String> {
+    let out = std::process::Command::new("systemctl")
+        .args(["get-default"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Multi-user readiness: is multi-user.target (or graphical) active?
+pub fn multiuser_ready() -> bool {
+    matches!(unit_state("multi-user.target"), TargetState::Active)
+        || matches!(unit_state("graphical.target"), TargetState::Active)
+}
+
+/// Rescue/emergency mode detection: are we in rescue.target?
+pub fn in_rescue() -> bool {
+    matches!(unit_state("rescue.target"), TargetState::Active)
+        || std::env::var("RUNLEVEL")
+            .map(|r| r.starts_with('1') || r.starts_with('S'))
+            .unwrap_or(false)
+}
+
+/// Parse `loginctl list-sessions --no-legend` output → session count.
+pub fn session_count() -> Option<usize> {
+    let out = std::process::Command::new("loginctl")
+        .args(["list-sessions", "--no-legend"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let n = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    Some(n)
+}
+
+/// Login capacity assessment vs MaxUsers-style limits.
+/// Returns (current_sessions, warning_threshold_exceeded).
+pub fn capacity_check(warn_at: usize) -> Option<(usize, bool)> {
+    session_count().map(|n| (n, n >= warn_at))
+}
+
+/// Units required for multi-user operation (static checklist).
+pub const MULTIUSER_UNITS: &[&str] = &[
+    "multi-user.target",
+    "getty@.service", // template — checked via instances
+    "systemd-logind.service",
+    "NetworkManager.service",
+    "dbus.service",
+];
+
+/// Check which checklist units are active (templates noted).
+pub fn checklist() -> Vec<(String, TargetState)> {
+    MULTIUSER_UNITS
+        .iter()
+        .map(|u| {
+            let state = if u.contains('@') {
+                // template: check any instance
+                let out = std::process::Command::new("systemctl")
+                    .args([
+                        "list-units",
+                        "--type=service",
+                        "--state=active",
+                        "--no-legend",
+                        u,
+                    ])
+                    .output();
+                match out {
+                    Ok(o) => {
+                        let t = String::from_utf8_lossy(&o.stdout);
+                        if t.lines().any(|l| l.contains("active")) {
+                            TargetState::Active
+                        } else {
+                            TargetState::Inactive
+                        }
+                    }
+                    Err(_) => TargetState::Unknown,
+                }
+            } else {
+                unit_state(u)
+            };
+            (u.to_string(), state)
+        })
+        .collect()
+}
+
+/// Parse /etc/inittab-style runlevel lines (SysV fallback).
+/// Parse inittab `id:runlevel:action:command` lines → (runlevel, "action command").
+pub fn parse_inittab(text: &str) -> Vec<(char, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
         }
-    }
-
-    pub fn add_user(&mut self, item: User) -> Result<(), MultiUserError> {
-        if item.name.trim().is_empty() {
-            return Err(MultiUserError::EmptyUserName);
+        let f: Vec<&str> = l.splitn(4, ':').collect();
+        if f.len() < 3 || f[1].len() != 1 {
+            continue;
         }
-        let id = item.id.clone();
-        if self.users.contains_key(&id) {
-            return Err(MultiUserError::DuplicateUser(id.clone()));
-        }
-        self.users.insert(id, item);
-        Ok(())
-    }
-
-    pub fn user_count(&self) -> usize {
-        self.users.len()
-    }
-
-    pub fn get_user(&self, id: &str) -> Option<&User> {
-        self.users.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), MultiUserError> {
-        if event.subject.trim().is_empty() {
-            return Err(MultiUserError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn users(&self) -> impl Iterator<Item = &User> {
-        self.users.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.users.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, MultiUserError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(MultiUserError::Io(e)),
+        let Some(c) = f[1].chars().next() else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || MultiUserError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_user(User {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
+        let action = if f.len() == 4 {
+            format!("{} {}", f[2], f[3])
+        } else {
+            f[2].to_string()
+        };
+        out.push((c, action.trim().to_string()));
     }
+    out
+}
+
+/// Default runlevel from inittab (last `id:` line wins).
+pub fn inittab_default(text: &str) -> Option<char> {
+    // initdefault line: id:<ignored>:initdefault:<runlevel?> — actually
+    // format is "id:runlevels:initdefault:" where runlevels field holds
+    // the default. Our parser stored (level_char, action) so find the
+    // entry whose action is initdefault.
+    parse_inittab(text)
+        .iter()
+        .find(|(_, a)| a.starts_with("initdefault"))
+        .map(|(c, _)| *c)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_user(id: &str, name: &str) -> User {
-        User {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn target_state_parse() {
+        assert_eq!(TargetState::parse("active"), TargetState::Active);
+        assert_eq!(TargetState::parse("inactive"), TargetState::Inactive);
+        assert_eq!(TargetState::parse("failed"), TargetState::Failed);
+        assert_eq!(TargetState::parse("garbage"), TargetState::Unknown);
     }
 
     #[test]
-    fn test_create() {
-        let m = MultiUser::new("MultiUser");
-        assert_eq!(m.name, "MultiUser");
-        assert_eq!(m.user_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn inittab_parse() {
+        let t = "# comment\nl0:0:wait:/sbin/halt\nl3:3:wait:/sbin/agetty\nid:3:initdefault:\n";
+        let v = parse_inittab(t);
+        assert_eq!(v.len(), 3);
+        assert_eq!(inittab_default(t), Some('3'));
     }
 
     #[test]
-    fn test_add_user() {
-        let mut m = MultiUser::new("MultiUser");
-        m.add_user(sample_user("a1", "Alpha")).unwrap();
-        assert_eq!(m.user_count(), 1);
-        assert!(m.get_user("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = MultiUser::new("MultiUser");
-        assert!(m.add_user(sample_user("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = MultiUser::new("MultiUser");
-        m.add_user(sample_user("x", "One")).unwrap();
-        assert!(m.add_user(sample_user("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = MultiUser::new("MultiUser");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn checklist_shape() {
+        let c = checklist();
+        assert_eq!(c.len(), MULTIUSER_UNITS.len());
+        // states are valid enum values
+        assert!(c.iter().all(|(_, s)| matches!(
+            s,
+            TargetState::Active
+                | TargetState::Inactive
+                | TargetState::Failed
+                | TargetState::Unknown
+        )));
     }
 }
