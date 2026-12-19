@@ -1,6 +1,6 @@
 ---
 name: sigmaos-multi-user-maintenance
-description: Maintain SigmaOS-multi-user (system): multi user
+description: "Maintain SigmaOS-multi-user (system): multi user"
 ---
 
 # SigmaOS-multi-user Maintenance & Parity Skill
