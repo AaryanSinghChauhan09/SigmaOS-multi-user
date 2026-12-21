@@ -7,7 +7,7 @@ description = "multi-user.target state and session capacity"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-multi-user"]
 depends_on = []
 
 [maturity]
