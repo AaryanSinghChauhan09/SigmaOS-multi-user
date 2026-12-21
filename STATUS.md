@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** multi user
+- **Description:** multi-user.target state and session capacity
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-multi-user` · Version `0.1.0` · Kind `user_management` · Category `User Management`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

@@ -3,7 +3,7 @@ name = "SigmaOS-multi-user"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Multi user — SigmaOS component"
+description = "multi-user.target state and session capacity"
 upstream = []
 
 [contract]
