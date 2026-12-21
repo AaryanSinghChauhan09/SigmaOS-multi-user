@@ -3,7 +3,7 @@ name = "SigmaOS-multi-user"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "multi user"
+description = "Multi user — SigmaOS component"
 upstream = []
 
 [contract]
