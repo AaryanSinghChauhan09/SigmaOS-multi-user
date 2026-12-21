@@ -1,6 +1,6 @@
 # SigmaOS-multi-user
 
-- **Description:** multi user
+- **Description:** Multi user — SigmaOS component
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~296 non-empty LOC
 - **Tests:** `tests/` present
