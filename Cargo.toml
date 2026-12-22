@@ -3,7 +3,7 @@ name = "SigmaOS-multi-user"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS multi-user component - user_management"
+description = "multi-user.target state and session capacity"
 
 [lib]
 name = "multi_user"
