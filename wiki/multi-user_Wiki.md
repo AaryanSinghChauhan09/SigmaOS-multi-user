@@ -4,7 +4,7 @@ multi user
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-multi-user`
 - **Maturity:** Implemented
 - **Language:** rust
 
